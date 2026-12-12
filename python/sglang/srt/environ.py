@@ -2024,6 +2024,9 @@ class Envs:
     # build_tree_kernel_efficient into CuTe DSL + cuda.coop.cutlass CUB kernels when
     # the CUDA 13.1-13.4 + nvidia-cutlass-dsl>=4.9 + cuda-coop-cutlass toolchain is present.
     SGLANG_OPT_SPEC_COOP_EAGLE_TREE = EnvBool(True)
+    # Fuse MoE router BF16->FP32 Tensor Core GEMM (Blackwell tcgen05 TMEM on SM100/103,
+    # warp.MmaF16BF16Op on SM80+/90/120/121) with cuda.coop.cutlass Top-K gating.
+    SGLANG_OPT_MOE_COOP_TC_ROUTER = EnvBool(True)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(

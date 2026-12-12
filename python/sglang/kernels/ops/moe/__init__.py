@@ -485,3 +485,12 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+register_kernel(
+    KernelSpec(
+        op="moe.coop_tc_moe_router",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.moe.coop_tc_moe_router:coop_tc_moe_router",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)

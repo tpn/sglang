@@ -1301,38 +1301,46 @@ class DeepseekV2MoE(nn.Module):
         )
 
         # router_logits: (num_tokens, n_experts)
-        if _is_hip:
-            router_logits, router_logits_partials = _hip_moe.forward_gate(
-                self,
-                hidden_states,
-                gemm_output_zero_allocator,
-                fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
-            )
+        fused_topk_output = (
+            None
+            if use_flashinfer_trtllm_bypass
+            else self._try_coop_tc_gate_and_topk(hidden_states, use_vision_topk)
+        )
+        if fused_topk_output is not None:
+            topk_output = fused_topk_output
         else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            router_logits_partials = None
-        if use_flashinfer_trtllm_bypass:
-            topk_output = self.topk.forward_cuda(hidden_states, router_logits)
-        else:
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
+            if _is_hip:
+                router_logits, router_logits_partials = _hip_moe.forward_gate(
                     self,
-                    router_logits,
-                    input_ids_global,
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
                 )
             else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                router_logits_partials = None
+            if use_flashinfer_trtllm_bypass:
+                topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         # Issued after the router so the main chain stays on the main stream at replay.
         routed_pre_quant_input = pre_quant_input
         if should_quant_routed_input_mxfp8:
@@ -1439,6 +1447,30 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def _try_coop_tc_gate_and_topk(
+        self,
+        hidden_states: torch.Tensor,
+        use_vision_topk: bool,
+    ) -> Optional[TopKOutput]:
+        if (
+            not _is_cuda
+            or _is_hip
+            or use_vision_topk
+            or getattr(self, "is_hash", False)
+            or self.gate.weight.dtype != torch.bfloat16
+        ):
+            return None
+        from sglang.kernels.ops.moe.coop_tc_moe_router import (
+            try_coop_tc_moe_topk_output,
+        )
+
+        return try_coop_tc_moe_topk_output(
+            hidden_states=hidden_states,
+            weight=self.gate.weight,
+            bias=self.gate.e_score_correction_bias,
+            topk_op=self.topk,
+        )
+
     def gate_and_topk(
         self,
         hidden_states: torch.Tensor,
@@ -1446,6 +1478,11 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor],
         use_vision_topk: bool,
     ):
+        fused_topk_output = self._try_coop_tc_gate_and_topk(
+            hidden_states, use_vision_topk
+        )
+        if fused_topk_output is not None:
+            return fused_topk_output
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
             router_logits, router_logits_partials = _hip_moe.forward_gate(

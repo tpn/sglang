@@ -336,6 +336,30 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             )
         ]
 
+    def _gate_and_topk(self, hidden_states: torch.Tensor):
+        if (
+            type(self.gate) is ReplicatedLinear
+            and getattr(self.gate, "bias", None) is None
+            and getattr(self.gate, "weight", None) is not None
+            and self.gate.weight.dtype == torch.bfloat16
+            and getattr(self.gate.quant_method, "__class__", None).__name__
+            == "UnquantizedLinearMethod"
+        ):
+            from sglang.kernels.ops.moe.coop_tc_moe_router import (
+                try_coop_tc_moe_topk_output,
+            )
+
+            fused_out = try_coop_tc_moe_topk_output(
+                hidden_states=hidden_states,
+                weight=self.gate.weight,
+                bias=None,
+                topk_op=self.topk,
+            )
+            if fused_out is not None:
+                return fused_out
+        router_logits, _ = self.gate(hidden_states)
+        return self.topk(hidden_states, router_logits)
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -344,9 +368,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
 
         if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            router_logits, _ = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_output = self._gate_and_topk(hidden_states)
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
         final_hidden_states = self.experts(hidden_states, topk_output)
@@ -356,12 +378,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            router_logits, _ = self.gate(hidden_states)
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-            )
+            topk_output = self._gate_and_topk(hidden_states)
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
         final_hidden_states = self.experts(
