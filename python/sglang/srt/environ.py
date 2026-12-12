@@ -2020,6 +2020,10 @@ class Envs:
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Fuse EAGLE/MTP tree drafting (select_top_k_tokens, organize_draft_results) and
+    # build_tree_kernel_efficient into CuTe DSL + cuda.coop.cutlass CUB kernels when
+    # the CUDA 13.1-13.4 + nvidia-cutlass-dsl>=4.9 + cuda-coop-cutlass toolchain is present.
+    SGLANG_OPT_SPEC_COOP_EAGLE_TREE = EnvBool(True)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(

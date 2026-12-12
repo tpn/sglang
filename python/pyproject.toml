@@ -194,6 +194,12 @@ foundry = [
   "foundry-core>=0.1.0rc5,<0.2 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
+# Fused CuTe DSL + CUB cooperative speculative-decoding kernels
+# (requires CUDA 13.1-13.4 NVRTC/nvJitLink and nvidia-cutlass-dsl[cu13]>=4.9.0.dev1,<5).
+coop = [
+  "cuda-coop-cutlass>=0.1.0,<0.2 ; sys_platform == 'linux'",
+]
+
 test = [
   "accelerate",
   "addict",
