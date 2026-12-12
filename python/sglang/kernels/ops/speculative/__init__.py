@@ -141,5 +141,23 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
             ),
         )
     )
+del _fn
+
+# CuTe DSL + cuda.coop.cutlass fused EAGLE/MTP tree drafting and mask construction
+# (SM80+, runtime-gated on CUDA 13.1-13.4 NVRTC/nvJitLink + nvidia-cutlass-dsl>=4.9).
+for _fn in (
+    "try_coop_select_top_k_tokens_later",
+    "try_coop_organize_draft_results",
+    "try_coop_build_tree_kernel_efficient",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.CUTE_DSL,
+            target=f"sglang.kernels.ops.speculative.coop_eagle_tree:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        )
+    )
+del _fn
 
 __all__ = []

@@ -11,6 +11,10 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.kernels.ops.speculative.coop_eagle_tree import (
+    try_coop_build_tree_kernel_efficient,
+    try_coop_organize_draft_results,
+)
 from sglang.kernels.ops.speculative.spec_tree import (
     TreeMaskMode,
     build_tree_kernel_efficient_func,
@@ -259,6 +263,12 @@ def organize_draft_results(
     parents_list: List[torch.Tensor],
     num_draft_token: int,
 ):
+    coop_out = try_coop_organize_draft_results(
+        score_list, token_list, parents_list, num_draft_token
+    )
+    if coop_out is not None:
+        return coop_out
+
     # b, n, topk; n = 1 + (num_steps-1) * topk
     score_list = torch.cat(score_list, dim=1).flatten(1)
     # b, (topk + (num_steps-1) * topk)
@@ -305,6 +315,23 @@ def build_tree_kernel_efficient(
     tree_mask_buf: Optional[torch.Tensor] = None,
     fill_prefix_mask: bool = True,
 ):
+    coop_out = try_coop_build_tree_kernel_efficient(
+        bonus_tokens=bonus_tokens,
+        parent_list=parent_list,
+        top_scores_index=top_scores_index,
+        draft_tokens=draft_tokens,
+        seq_lens=seq_lens,
+        seq_lens_sum=seq_lens_sum,
+        topk=topk,
+        spec_steps=spec_steps,
+        num_verify_tokens=num_verify_tokens,
+        tree_mask_mode=tree_mask_mode,
+        tree_mask_buf=tree_mask_buf,
+        fill_prefix_mask=fill_prefix_mask,
+    )
+    if coop_out is not None:
+        return coop_out
+
     draft_tokens = torch.cat((bonus_tokens.unsqueeze(1), draft_tokens), dim=1).flatten()
 
     # seq_lens_sum == sum(seq_lens); seq_lens: sequence length without draft tokens

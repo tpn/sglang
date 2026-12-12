@@ -17,6 +17,9 @@ from sglang.kernels.ops.speculative.cache_locs import (
     fill_front_out_cache_loc_func,
     generate_draft_decode_window_kv_indices,
 )
+from sglang.kernels.ops.speculative.coop_eagle_tree import (
+    try_coop_select_top_k_tokens_later,
+)
 from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func,
 )
@@ -586,6 +589,11 @@ def select_top_k_tokens(
 ):
     if i == 0:
         return _select_top_k_tokens_first(topk_p, topk_index, hidden_states, topk)
+    coop_out = try_coop_select_top_k_tokens_later(
+        i, topk_p, topk_index, hidden_states, scores, topk
+    )
+    if coop_out is not None:
+        return coop_out
     return _select_top_k_tokens_later(
         i, topk_p, topk_index, hidden_states, scores, topk
     )
