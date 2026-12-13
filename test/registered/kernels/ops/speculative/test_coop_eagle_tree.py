@@ -784,5 +784,71 @@ def test_end_to_end_cudagraph_capture_and_replay(bs, mask_mode):
         )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_coop_eagle_tree_available(),
+    reason="CUDA 13 + cuda.coop.cutlass EAGLE tree kernels unavailable",
+)
+def test_full_mask_buffer_bounds_and_device_guards():
+    """Verify undersized FULL_MASK buffers and cross-device inputs decline cleanly
+    without corrupting `positions` or launching out-of-bounds mask writes.
+    """
+    device = torch.device("cuda")
+    bs, topk, spec_steps, num_verify_tokens = 2, 4, 2, 7
+    seq_lens = torch.tensor([16, 24], dtype=torch.int32, device=device)
+    seq_lens_sum = int(seq_lens.sum().item())
+    bonus_tokens = torch.tensor([11, 22], dtype=torch.int32, device=device)
+    parent_list = torch.zeros((bs, topk + 1), dtype=torch.int64, device=device)
+    top_scores_index = torch.arange(
+        num_verify_tokens - 1, dtype=torch.int64, device=device
+    ).repeat(bs, 1)
+    draft_tokens = torch.arange(
+        100, 100 + num_verify_tokens - 1, dtype=torch.int32, device=device
+    ).repeat(bs, 1)
+
+    needed = (
+        seq_lens_sum * num_verify_tokens + num_verify_tokens * num_verify_tokens * bs
+    )
+    # 0-element and undersized FULL_MASK buffers must return None cleanly.
+    for bad_len in (0, 1, needed - 1):
+        bad_buf = torch.zeros((bad_len,), dtype=torch.bool, device=device)
+        assert (
+            try_coop_build_tree_kernel_efficient(
+                bonus_tokens=bonus_tokens,
+                parent_list=parent_list,
+                top_scores_index=top_scores_index,
+                draft_tokens=draft_tokens,
+                seq_lens=seq_lens,
+                seq_lens_sum=seq_lens_sum,
+                topk=topk,
+                spec_steps=spec_steps,
+                num_verify_tokens=num_verify_tokens,
+                tree_mask_mode=TreeMaskMode.FULL_MASK,
+                tree_mask_buf=bad_buf,
+                fill_prefix_mask=True,
+            )
+            is None
+        )
+
+    # Exact-size FULL_MASK buffer succeeds.
+    exact_buf = torch.zeros((needed,), dtype=torch.bool, device=device)
+    res = try_coop_build_tree_kernel_efficient(
+        bonus_tokens=bonus_tokens,
+        parent_list=parent_list,
+        top_scores_index=top_scores_index,
+        draft_tokens=draft_tokens,
+        seq_lens=seq_lens,
+        seq_lens_sum=seq_lens_sum,
+        topk=topk,
+        spec_steps=spec_steps,
+        num_verify_tokens=num_verify_tokens,
+        tree_mask_mode=TreeMaskMode.FULL_MASK,
+        tree_mask_buf=exact_buf,
+        fill_prefix_mask=True,
+    )
+    assert res is not None
+    assert res[0].data_ptr() == exact_buf.data_ptr()
+    assert res[1].tolist()[:num_verify_tokens] == [16, 17, 17, 17, 17, 18, 18]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

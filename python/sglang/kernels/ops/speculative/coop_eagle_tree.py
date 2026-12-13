@@ -51,9 +51,16 @@ _MAX_VERIFY_TOKENS = 1024
 _MAX_STEP_TOPK = 32
 
 _coop_runtime_disabled = False
+_logged_eagle_dispatch: set[str] = set()
 _compiled_select_later_cache: Dict[Tuple[Any, ...], Any] = {}
 _compiled_organize_cache: Dict[Tuple[Any, ...], Any] = {}
 _compiled_build_tree_cache: Dict[Tuple[Any, ...], Any] = {}
+
+
+def _log_eagle_dispatch_once(kernel_name: str) -> None:
+    if kernel_name not in _logged_eagle_dispatch:
+        _logged_eagle_dispatch.add(kernel_name)
+        logger.info("Using cuda.coop.cutlass fused EAGLE kernel: %s", kernel_name)
 
 
 @functools.lru_cache(maxsize=1)
@@ -488,6 +495,8 @@ def try_coop_select_top_k_tokens_later(
         not scores.is_cuda
         or not topk_p.is_cuda
         or not topk_index.is_cuda
+        or topk_p.device != scores.device
+        or topk_index.device != scores.device
         or scores.dtype != torch.float32
         or topk_p.dtype != torch.float32
         or topk_index.dtype not in (torch.int64, torch.int32)
@@ -500,6 +509,10 @@ def try_coop_select_top_k_tokens_later(
         return None
     if topk > 1 and (
         scores.stride(1) != 1 or topk_p.stride(1) != 1 or topk_index.stride(1) != 1
+    ):
+        return None
+    if hidden_states is not None and (
+        not hidden_states.is_cuda or hidden_states.device != scores.device
     ):
         return None
 
@@ -603,7 +616,9 @@ def try_coop_select_top_k_tokens_later(
     ti_align = _pointer_align(ti_ptr_int, ti_elem, ti_elem)
     parent_offset_val = topk_sq * (step_idx - 1) + topk
 
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     cache_key = (
+        dev_idx,
         topk,
         threads,
         items_per_thread,
@@ -712,6 +727,7 @@ def try_coop_select_top_k_tokens_later(
             )
             compiled_entry = (compiled_fn, TokDtype, HiddenWord)
             _compiled_select_later_cache[cache_key] = compiled_entry
+            _log_eagle_dispatch_once("coop_select_top_k_tokens_later")
         except Exception as exc:
             _disable_coop_on_compile_error("coop_select_top_k_tokens_later", exc)
             return None
@@ -1010,6 +1026,8 @@ def try_coop_organize_draft_results(
         if (
             not sc.is_cuda
             or not tk.is_cuda
+            or sc.device != first_score.device
+            or tk.device != first_score.device
             or sc.dtype != torch.float32
             or tk.dtype != tok_dtype
         ):
@@ -1025,7 +1043,12 @@ def try_coop_organize_draft_results(
     parent_widths: List[int] = []
     par_strides: List[int] = []
     for par in parents_list[:-1]:
-        if not par.is_cuda or par.dtype != torch.int64 or par.ndim != 2:
+        if (
+            not par.is_cuda
+            or par.device != first_score.device
+            or par.dtype != torch.int64
+            or par.ndim != 2
+        ):
             return None
         ok_p, w_p, s0_p = _is_batch_row_contiguous(par, bs)
         if not ok_p or w_p <= 0:
@@ -1076,9 +1099,11 @@ def try_coop_organize_draft_results(
     ) = _load_cute_primitives()
     TokDtype = Int64 if tok_is_i64 else Int32
 
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     step_widths_t = tuple(step_widths)
     parent_widths_t = tuple(parent_widths)
     cache_key = (
+        dev_idx,
         step_widths_t,
         parent_widths_t,
         k_sel,
@@ -1170,6 +1195,7 @@ def try_coop_organize_draft_results(
                 options=compile_opts,
             )
             _compiled_organize_cache[cache_key] = compiled_fn
+            _log_eagle_dispatch_once("coop_organize_draft_results")
         except Exception as exc:
             _disable_coop_on_compile_error("coop_organize_draft_results", exc)
             return None
@@ -1660,6 +1686,10 @@ def try_coop_build_tree_kernel_efficient(
         or not draft_tokens.is_cuda
         or not top_scores_index.is_cuda
         or not parent_list.is_cuda
+        or bonus_tokens.device != seq_lens.device
+        or draft_tokens.device != seq_lens.device
+        or top_scores_index.device != seq_lens.device
+        or parent_list.device != seq_lens.device
     ):
         return None
     if (
@@ -1696,8 +1726,17 @@ def try_coop_build_tree_kernel_efficient(
         return None
 
     packed_bytes_per_item = 1
+    if mode_int == int(TreeMaskMode.FULL_MASK) and seq_lens_sum < 0:
+        return None
+    full_mask_needed = (
+        seq_lens_sum * num_verify_tokens + num_verify_tokens * num_verify_tokens * bs
+    )
     if tree_mask_buf is not None:
-        if not tree_mask_buf.is_cuda or not tree_mask_buf.is_contiguous():
+        if (
+            not tree_mask_buf.is_cuda
+            or tree_mask_buf.device != device
+            or not tree_mask_buf.is_contiguous()
+        ):
             return None
         elem_bytes = tree_mask_buf.element_size()
         if mode_int == int(TreeMaskMode.QLEN_ONLY_BITPACKING):
@@ -1718,7 +1757,7 @@ def try_coop_build_tree_kernel_efficient(
             ):
                 return None
         else:
-            if elem_bytes != 1:
+            if elem_bytes != 1 or tree_mask_buf.numel() < full_mask_needed:
                 return None
         tree_mask = tree_mask_buf
     elif mode_int == int(TreeMaskMode.QLEN_ONLY):
@@ -1741,11 +1780,7 @@ def try_coop_build_tree_kernel_efficient(
             device=device,
         )
     else:
-        mask_shape = (
-            seq_lens_sum * num_verify_tokens
-            + num_verify_tokens * num_verify_tokens * bs,
-        )
-        tree_mask = torch.empty(mask_shape, dtype=torch.bool, device=device)
+        tree_mask = torch.empty((full_mask_needed,), dtype=torch.bool, device=device)
 
     retrieve_buf = torch.empty(
         (3, bs, num_verify_tokens), device=device, dtype=torch.long
@@ -1795,7 +1830,9 @@ def try_coop_build_tree_kernel_efficient(
         _,
     ) = _load_cute_primitives()
 
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     cache_key = (
+        dev_idx,
         topk,
         spec_steps,
         num_verify_tokens,
@@ -1811,6 +1848,11 @@ def try_coop_build_tree_kernel_efficient(
         has_tvm_ffi,
     )
 
+    # bs > 0 and num_verify_tokens >= 1 guarantee tree_mask.numel() > 0 across
+    # all modes above; never alias mask_addr to positions.
+    if tree_mask.numel() <= 0:
+        return None
+
     fallback_i64_addr = positions.data_ptr()
     bonus_addr = bonus_tokens.data_ptr()
     plist_addr = parent_list.data_ptr() if parent_width > 0 else fallback_i64_addr
@@ -1823,7 +1865,7 @@ def try_coop_build_tree_kernel_efficient(
         else draft_tokens_out.data_ptr()
     )
     seq_addr = seq_lens.data_ptr()
-    mask_addr = tree_mask.data_ptr() if tree_mask.numel() > 0 else fallback_i64_addr
+    mask_addr = tree_mask.data_ptr()
     ridx_addr = retrieve_index.data_ptr()
     rntok_addr = retrieve_next_token.data_ptr()
     rnsib_addr = retrieve_next_sibling.data_ptr()
@@ -1948,6 +1990,7 @@ def try_coop_build_tree_kernel_efficient(
                 mask_elem,
             )
             _compiled_build_tree_cache[cache_key] = compiled_entry
+            _log_eagle_dispatch_once("coop_build_tree_kernel_efficient")
         except Exception as exc:
             _disable_coop_on_compile_error("coop_build_tree_kernel_efficient", exc)
             return None
