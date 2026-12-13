@@ -546,6 +546,9 @@ def try_coop_select_top_k_tokens_later(
 
     topk_sq = topk * topk
     device = scores.device
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if dev_idx != torch.cuda.current_device():
+        return None
     if bs == 0:
         expand_scores = torch.empty((0, topk, topk), dtype=torch.float32, device=device)
         topk_cs_p = torch.empty((0, topk), dtype=torch.float32, device=device)
@@ -616,7 +619,6 @@ def try_coop_select_top_k_tokens_later(
     ti_align = _pointer_align(ti_ptr_int, ti_elem, ti_elem)
     parent_offset_val = topk_sq * (step_idx - 1) + topk
 
-    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     cache_key = (
         dev_idx,
         topk,
@@ -1062,6 +1064,9 @@ def try_coop_organize_draft_results(
         return None
 
     device = first_score.device
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if dev_idx != torch.cuda.current_device():
+        return None
     p_total = sum(parent_widths)
     parent_out = torch.empty((bs, p_total), dtype=torch.int64, device=device)
     top_scores_index = torch.empty((bs, k_sel), dtype=torch.int64, device=device)
@@ -1099,7 +1104,6 @@ def try_coop_organize_draft_results(
     ) = _load_cute_primitives()
     TokDtype = Int64 if tok_is_i64 else Int32
 
-    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     step_widths_t = tuple(step_widths)
     parent_widths_t = tuple(parent_widths)
     cache_key = (
@@ -1721,6 +1725,9 @@ def try_coop_build_tree_kernel_efficient(
         return None
 
     device = seq_lens.device
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if dev_idx != torch.cuda.current_device():
+        return None
     out_tok_dtype = torch.promote_types(bonus_tokens.dtype, draft_tokens.dtype)
     if out_tok_dtype not in (torch.int32, torch.int64):
         return None
@@ -1830,7 +1837,6 @@ def try_coop_build_tree_kernel_efficient(
         _,
     ) = _load_cute_primitives()
 
-    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
     cache_key = (
         dev_idx,
         topk,
@@ -1848,11 +1854,6 @@ def try_coop_build_tree_kernel_efficient(
         has_tvm_ffi,
     )
 
-    # bs > 0 and num_verify_tokens >= 1 guarantee tree_mask.numel() > 0 across
-    # all modes above; never alias mask_addr to positions.
-    if tree_mask.numel() <= 0:
-        return None
-
     fallback_i64_addr = positions.data_ptr()
     bonus_addr = bonus_tokens.data_ptr()
     plist_addr = parent_list.data_ptr() if parent_width > 0 else fallback_i64_addr
@@ -1865,6 +1866,7 @@ def try_coop_build_tree_kernel_efficient(
         else draft_tokens_out.data_ptr()
     )
     seq_addr = seq_lens.data_ptr()
+    # Guaranteed non-empty here because bs > 0 and num_verify_tokens >= 1.
     mask_addr = tree_mask.data_ptr()
     ridx_addr = retrieve_index.data_ptr()
     rntok_addr = retrieve_next_token.data_ptr()

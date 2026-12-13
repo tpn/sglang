@@ -788,9 +788,9 @@ def test_end_to_end_cudagraph_capture_and_replay(bs, mask_mode):
     not torch.cuda.is_available() or not is_coop_eagle_tree_available(),
     reason="CUDA 13 + cuda.coop.cutlass EAGLE tree kernels unavailable",
 )
-def test_full_mask_buffer_bounds_and_device_guards():
-    """Verify undersized FULL_MASK buffers and cross-device inputs decline cleanly
-    without corrupting `positions` or launching out-of-bounds mask writes.
+def test_full_mask_buffer_bounds_and_device_guards(monkeypatch: pytest.MonkeyPatch):
+    """Verify undersized FULL_MASK buffers and mismatched/non-current devices
+    decline cleanly without corrupting `positions` or launching on the wrong stream.
     """
     device = torch.device("cuda")
     bs, topk, spec_steps, num_verify_tokens = 2, 4, 2, 7
@@ -848,6 +848,49 @@ def test_full_mask_buffer_bounds_and_device_guards():
     assert res is not None
     assert res[0].data_ptr() == exact_buf.data_ptr()
     assert res[1].tolist()[:num_verify_tokens] == [16, 17, 17, 17, 17, 18, 18]
+
+    # Non-current active CUDA device must decline across all three ops so TVM-FFI
+    # env-stream launches never target the wrong device stream/context.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 99)
+    scores = torch.randn((bs, topk), dtype=torch.float32, device=device)
+    topk_p = torch.rand((bs * topk, topk), dtype=torch.float32, device=device)
+    topk_idx = torch.zeros((bs * topk, topk), dtype=torch.int64, device=device)
+    assert (
+        try_coop_select_top_k_tokens_later(1, topk_p, topk_idx, None, scores, topk)
+        is None
+    )
+    assert (
+        try_coop_organize_draft_results(
+            [scores, scores],
+            [
+                torch.zeros((bs, topk), dtype=torch.int32, device=device),
+                torch.zeros((bs, topk), dtype=torch.int32, device=device),
+            ],
+            [
+                torch.zeros((bs, topk + 1), dtype=torch.int64, device=device),
+                torch.zeros((bs, topk), dtype=torch.int64, device=device),
+            ],
+            num_verify_tokens,
+        )
+        is None
+    )
+    assert (
+        try_coop_build_tree_kernel_efficient(
+            bonus_tokens=bonus_tokens,
+            parent_list=parent_list,
+            top_scores_index=top_scores_index,
+            draft_tokens=draft_tokens,
+            seq_lens=seq_lens,
+            seq_lens_sum=seq_lens_sum,
+            topk=topk,
+            spec_steps=spec_steps,
+            num_verify_tokens=num_verify_tokens,
+            tree_mask_mode=TreeMaskMode.FULL_MASK,
+            tree_mask_buf=exact_buf,
+            fill_prefix_mask=True,
+        )
+        is None
+    )
 
 
 if __name__ == "__main__":
