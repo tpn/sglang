@@ -2026,7 +2026,8 @@ class Envs:
     SGLANG_OPT_SPEC_COOP_EAGLE_TREE = EnvBool(True)
     # Fuse MoE router BF16->FP32 Tensor Core GEMM (Blackwell tcgen05 TMEM on SM100/103,
     # warp.MmaF16BF16Op on SM80+/90/120/121) with cuda.coop.cutlass Top-K gating.
-    SGLANG_OPT_MOE_COOP_TC_ROUTER = EnvBool(True)
+    # Disabled (opt-in) by default; set SGLANG_OPT_MOE_COOP_TC_ROUTER=1 to enable.
+    SGLANG_OPT_MOE_COOP_TC_ROUTER = EnvBool(False)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(

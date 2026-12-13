@@ -59,8 +59,9 @@ _SPLIT_K_CANDIDATES = (56, 32, 28, 16, 8, 4, 2, 1)
 MAX_COOP_TC_ROUTER_TOKENS = 256
 
 _coop_tc_router_disabled = False
+_logged_tc_router_dispatch: set[str] = set()
 _compiled_router_cache: Dict[Tuple[Any, ...], Any] = {}
-_eager_workspace_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+_eager_workspace_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @functools.lru_cache(maxsize=1)
@@ -224,6 +225,13 @@ def coop_tc_moe_router_covered(
         or weight.ndim != 2
     ):
         return False
+    dev_idx = (
+        torch.cuda.current_device()
+        if hidden_states.device.index is None
+        else int(hidden_states.device.index)
+    )
+    if dev_idx != torch.cuda.current_device():
+        return False
     num_tokens, hidden_size = hidden_states.shape
     num_experts, w_hidden = weight.shape
     if (
@@ -279,12 +287,24 @@ def _get_splitk_workspace(
     split_k: int,
     num_experts: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(partials_f32, counters_i32)`` safe for eager and CUDA-Graph capture."""
-    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    """Return ``(partials_f32, counters_i32)`` safe for eager and CUDA-Graph capture.
+
+    Capture streams always receive isolated graph-pool allocations so captured
+    replay never aliases eager execution or other captured graphs; eager streams
+    are cached per ``(dev_idx, stream_handle)``.
+    """
     min_elems = num_m_tiles * split_k * _TILE_T * num_experts
+    if torch.cuda.is_current_stream_capturing():
+        partials = torch.empty((min_elems,), dtype=torch.float32, device=device)
+        counters = torch.zeros((num_m_tiles,), dtype=torch.int32, device=device)
+        return partials, counters
+
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
     need_partials = max(min_elems, 64 * _TILE_T * 512)
     need_counters = max(num_m_tiles, 64)
-    cached = _eager_workspace_cache.get(dev_idx)
+    key = (dev_idx, stream_id)
+    cached = _eager_workspace_cache.get(key)
     if (
         cached is not None
         and cached[0].numel() >= min_elems
@@ -292,14 +312,9 @@ def _get_splitk_workspace(
     ):
         return cached
 
-    if torch.cuda.is_current_stream_capturing():
-        partials = torch.empty((min_elems,), dtype=torch.float32, device=device)
-        counters = torch.zeros((num_m_tiles,), dtype=torch.int32, device=device)
-        return partials, counters
-
     partials = torch.empty((need_partials,), dtype=torch.float32, device=device)
     counters = torch.zeros((need_counters,), dtype=torch.int32, device=device)
-    _eager_workspace_cache[dev_idx] = (partials, counters)
+    _eager_workspace_cache[key] = (partials, counters)
     return partials, counters
 
 
@@ -1046,11 +1061,11 @@ def _get_compiled_router(
 
             run_epi = True
             if cutlass.const_expr(split_k > 1):
+                membar_gl()
+                cute.arch.sync_threads()
                 if tid == 0:
-                    membar_gl()
                     old = atomic_add_global_u32(counters_ptr, bid_m, Uint32(1))
                     if old == Uint32(split_k - 1):
-                        membar_gl()
                         st_global_cg_u32(counters_ptr, bid_m, Uint32(0))
                         s_is_last[0] = Int32(1)
                     else:
@@ -1058,6 +1073,7 @@ def _get_compiled_router(
                 cute.arch.sync_threads()
                 run_epi = s_is_last[0] != Int32(0)
                 if run_epi:
+                    membar_gl()
                     tile_base = Int64(bid_m * split_k) * Int64(_TILE_T * num_experts)
                     for t in range(valid_t):
                         for item in cutlass.range_constexpr(items_per_thread):
@@ -1334,12 +1350,11 @@ def _get_compiled_router(
                             base_part + Int64(t * num_experts + e_idx),
                             sC[e_idx, t],
                         )
+                membar_gl()
                 cute.arch.sync_threads()
                 if tid == 0:
-                    membar_gl()
                     old = atomic_add_global_u32(counters_ptr, bid_m, Uint32(1))
                     if old == Uint32(split_k - 1):
-                        membar_gl()
                         st_global_cg_u32(counters_ptr, bid_m, Uint32(0))
                         s_is_last[0] = Int32(1)
                     else:
@@ -1347,6 +1362,7 @@ def _get_compiled_router(
                 cute.arch.sync_threads()
                 run_epi = s_is_last[0] != Int32(0)
                 if run_epi:
+                    membar_gl()
                     tile_base = Int64(bid_m * split_k) * Int64(_TILE_T * num_experts)
                     for t in range(valid_t):
                         for item in cutlass.range_constexpr(items_per_thread):
@@ -1555,6 +1571,13 @@ def coop_tc_moe_router(
         x_stride0_div8=x_stride0_div8,
     )
 
+    backend_tag = "tcgen05" if use_tc05 else "warp_mma"
+    if backend_tag not in _logged_tc_router_dispatch:
+        _logged_tc_router_dispatch.add(backend_tag)
+        logger.info(
+            "Using cuda.coop.cutlass fused Tensor Core MoE router (%s).", backend_tag
+        )
+
     out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=dev)
     out_i = torch.empty((num_tokens, topk), dtype=torch.int32, device=dev)
 
@@ -1720,18 +1743,22 @@ def auto_coop_tc_router_max_tokens(
     num_experts: int,
     hidden_size: int,
     scoring_func: str,
+    device: Optional[torch.device] = None,
 ) -> int:
     """Max token rows where automatic model-layer fusion beats SGLang's 2-launch
     CUDA Graph router baseline across SM100/SM103/SM107/SM120/SM121 (0 = defer)."""
+    tc05 = uses_tcgen05_tmem(device)
     if scoring_func == "softmax":
-        # Qwen3-MoE (E=128) uses ReplicatedLinear (cuBLAS) + topk_softmax: fused
-        # Tensor Core + coop wins across M=1..128 on B200, B300, GB300, Vera Rubin,
-        # GB10, RTX 5080, and RTX PRO 6000. E>=256 softmax (e.g. Qwen3.5 E=512)
-        # wins in decode M=1..2 before 1-CTA epilogue sorting dominates.
-        return 128 if num_experts <= 128 else 2
+        # Qwen3-MoE (E=128): tcgen05 + TMEM (SM100/103/107) wins up to M=32;
+        # portable WarpMMA (SM80+/90/120/121) wins in low-M decode (M<=4) before
+        # cuBLAS + topk_softmax overtakes 1-CTA WarpMMA at M>=8. E>=256 softmax
+        # (e.g. Qwen3.5 E=512) wins in decode M=1..2.
+        if num_experts <= 128:
+            return 32 if tc05 else 4
+        return 2
     if scoring_func == "sigmoid":
         if num_experts <= 128:
-            return 128
+            return 32 if tc05 else 4
         # For E>=256 sigmoid (DeepSeek-V3/R1), defer to SGLang's dedicated C++ JIT
         # SIMT tiny_gemm_bf16 + moe_route_warp inside CUDA Graph when nvcc JIT is
         # available, and fuse low-M decode (M<=2) when nvcc JIT is absent.
@@ -1761,6 +1788,7 @@ def try_coop_tc_moe_topk_output(
             num_experts=int(weight.shape[0]),
             hidden_size=int(weight.shape[1]),
             scoring_func=str(cfg.scoring_func),
+            device=hidden_states.device,
         )
         if max_tokens is None
         else int(max_tokens)

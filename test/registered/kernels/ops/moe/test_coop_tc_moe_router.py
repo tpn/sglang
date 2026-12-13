@@ -34,6 +34,12 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
+@pytest.fixture(autouse=True)
+def _enable_coop_tc_router_for_tests():
+    with envs.SGLANG_OPT_MOE_COOP_TC_ROUTER.override(True):
+        yield
+
+
 def _require_coop_tc():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -501,6 +507,7 @@ def test_cuda_graph_capture_and_multi_replay(num_tokens: int):
 
 
 def test_env_and_coverage_fallbacks():
+    assert envs.SGLANG_OPT_MOE_COOP_TC_ROUTER.default is False
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     x = torch.randn((4, 512), device="cuda", dtype=torch.bfloat16)
@@ -525,12 +532,27 @@ def test_env_and_coverage_fallbacks():
     assert not router_mod._coop_tc_router_disabled
 
 
-def test_auto_router_max_tokens_policy():
+def test_auto_router_max_tokens_policy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(router_mod, "uses_tcgen05_tmem", lambda _dev=None: True)
     assert (
         router_mod.auto_coop_tc_router_max_tokens(
             num_experts=128, hidden_size=4096, scoring_func="softmax"
         )
-        == 128
+        == 32
+    )
+    assert (
+        router_mod.auto_coop_tc_router_max_tokens(
+            num_experts=128, hidden_size=2048, scoring_func="sigmoid"
+        )
+        == 32
+    )
+
+    monkeypatch.setattr(router_mod, "uses_tcgen05_tmem", lambda _dev=None: False)
+    assert (
+        router_mod.auto_coop_tc_router_max_tokens(
+            num_experts=128, hidden_size=4096, scoring_func="softmax"
+        )
+        == 4
     )
     assert (
         router_mod.auto_coop_tc_router_max_tokens(
@@ -542,7 +564,7 @@ def test_auto_router_max_tokens_policy():
         router_mod.auto_coop_tc_router_max_tokens(
             num_experts=128, hidden_size=2048, scoring_func="sigmoid"
         )
-        == 128
+        == 4
     )
     assert router_mod.auto_coop_tc_router_max_tokens(
         num_experts=256, hidden_size=7168, scoring_func="sigmoid"
@@ -553,3 +575,26 @@ def test_auto_router_max_tokens_policy():
         )
         == 0
     )
+
+
+def test_splitk_workspace_capture_isolation_and_multistream():
+    _require_coop_tc()
+    dev = torch.device("cuda")
+    eager_p0, eager_c0 = router_mod._get_splitk_workspace(dev, 4, 8, 256)
+    s_side = torch.cuda.Stream()
+    with torch.cuda.stream(s_side):
+        side_p, side_c = router_mod._get_splitk_workspace(dev, 4, 8, 256)
+    assert side_p.data_ptr() != eager_p0.data_ptr()
+    assert side_c.data_ptr() != eager_c0.data_ptr()
+
+    # Capture AFTER eager warmup must still allocate isolated capture-pool buffers.
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1):
+        cap_p1, cap_c1 = router_mod._get_splitk_workspace(dev, 4, 8, 256)
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2):
+        cap_p2, cap_c2 = router_mod._get_splitk_workspace(dev, 4, 8, 256)
+    assert cap_p1.data_ptr() != eager_p0.data_ptr()
+    assert cap_c1.data_ptr() != eager_c0.data_ptr()
+    assert cap_p2.data_ptr() != eager_p0.data_ptr()
+    assert cap_c2.data_ptr() != eager_c0.data_ptr()
